@@ -21,7 +21,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Claude 사용량 미니")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
 
 static class Program
 {
@@ -40,6 +40,7 @@ static class Program
                 try { if (!mtx.WaitOne(15000)) return; } catch (AbandonedMutexException) { }
             }
             Updater.CleanupOld();
+            ThreadPool.QueueUserWorkItem(_ => UsageForm.FixStartupPublic());
             try { SetProcessDPIAware(); } catch { }
             ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
             Application.EnableVisualStyles();
@@ -266,18 +267,86 @@ class UsageForm : Form
     }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    bool IsStartup()
+    const string RunName = "ClaudeUsageMini";
+    static readonly string LocalDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ClaudeUsageMini");
+    static readonly string LocalExe = Path.Combine(LocalDir, "ClaudeUsageMini.exe");
+
+    static string RunValue()
     {
-        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("ClaudeUsageMini") != null;
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k == null ? null : k.GetValue(RunName) as string;
     }
+    static string RunPath() { var v = RunValue(); return v == null ? null : v.Trim().Trim('"'); }
+    bool IsStartup() { return RunValue() != null; }
+
+    // NAS·네트워크 드라이브 경로는 로그온 직후 아직 연결되지 않았거나 보안 경고에 막혀 시작 실행이 실패함
+    static bool IsNetworkPath(string path)
+    {
+        try
+        {
+            if (path.StartsWith(@"\\")) return true;
+            var root = Path.GetPathRoot(path);
+            return !string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Network;
+        }
+        catch { return false; }
+    }
+
+    // 시작 시 실행할 exe: 로컬이면 현재 exe, 네트워크면 내 PC(LocalAppData)에 복사한 exe
+    static string StartupTarget(bool copyIfNeeded)
+    {
+        string exe = Application.ExecutablePath;
+        if (!IsNetworkPath(exe)) return exe;
+        if (copyIfNeeded)
+        {
+            Directory.CreateDirectory(LocalDir);
+            bool same = File.Exists(LocalExe) && new FileInfo(LocalExe).Length == new FileInfo(exe).Length
+                        && File.GetLastWriteTimeUtc(LocalExe) >= File.GetLastWriteTimeUtc(exe);
+            if (!same && !string.Equals(LocalExe, exe, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Copy(exe, LocalExe, true); }
+                catch (IOException) { /* 로컬 사본이 실행 중이면 그대로 사용 */ }
+            }
+        }
+        return LocalExe;
+    }
+
+    static void SetRun(string target)
+    {
+        using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue(RunName, "\"" + target + "\"");
+    }
+
     void ToggleStartup()
     {
-        using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+        if (IsStartup())
         {
-            if (k.GetValue("ClaudeUsageMini") != null) k.DeleteValue("ClaudeUsageMini");
-            else k.SetValue("ClaudeUsageMini", "\"" + Application.ExecutablePath + "\"");
+            using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.DeleteValue(RunName, false);
+            return;
         }
+        try
+        {
+            string target = StartupTarget(true);
+            SetRun(target);
+            if (!string.Equals(target, Application.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+                MessageBox.Show(this, "지금 프로그램이 네트워크 폴더(NAS)에서 실행 중입니다.\n네트워크 경로는 Windows 시작 직후 연결이 늦어 실행되지 않으므로,\n내 PC에 복사본을 만들어 시작 프로그램으로 등록했습니다.\n\n" + target, "Claude 사용량 미니");
+        }
+        catch (Exception ex) { MessageBox.Show(this, "시작 프로그램 등록 실패: " + ex.Message, "Claude 사용량 미니"); }
     }
+
+    // 실행할 때마다 시작 등록 상태 점검: 등록된 파일이 없거나 네트워크 경로면 바로잡음
+    static void FixStartup()
+    {
+        try
+        {
+            string reg = RunPath();
+            if (reg == null) return;
+            bool bad = !File.Exists(reg) || IsNetworkPath(reg);
+            if (bad) SetRun(StartupTarget(true));
+            else if (string.Equals(reg, LocalExe, StringComparison.OrdinalIgnoreCase) && IsNetworkPath(Application.ExecutablePath))
+                StartupTarget(true);   // NAS 쪽이 더 새 버전이면 로컬 사본 갱신
+        }
+        catch { }
+    }
+
+    public static void FixStartupPublic() { FixStartup(); }
 
     static void OpenUrl(string u) { try { Process.Start(u); } catch { } }
 
