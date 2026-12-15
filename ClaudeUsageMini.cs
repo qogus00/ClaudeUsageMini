@@ -21,7 +21,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("Claude 사용량 미니")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
 
 static class Program
 {
@@ -168,7 +168,7 @@ class UsageForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
-        updTimer.Interval = 6 * 3600 * 1000;   // 6시간마다 업데이트 확인
+        updTimer.Interval = 3600 * 1000;   // 1시간마다 업데이트 확인
         updTimer.Tick += (s, ev) => Updater.CheckAsync(this, false);
         updTimer.Start();
         var first = new System.Windows.Forms.Timer { Interval = 8000 };
@@ -444,7 +444,7 @@ class UsageForm : Form
                     rows = res; error = false; lastOk = DateTime.Now;
                     status = null;
                     UpdateSize(); KeepBottomAnchored(oldH);
-                    tip.SetToolTip(this, "마지막 갱신 " + lastOk.ToString("HH:mm:ss") + "\n더블클릭: 사용량 페이지 · 우클릭: 메뉴");
+                    SetNormalTip("마지막 갱신 " + lastOk.ToString("HH:mm:ss") + "\n더블클릭: 사용량 페이지 · 우클릭: 메뉴");
                     Invalidate();
                 }));
             }
@@ -457,7 +457,7 @@ class UsageForm : Form
         int oldH = Height;
         error = true; status = msg;
         UpdateSize(); KeepBottomAnchored(oldH);
-        tip.SetToolTip(this, msg + (lastOk != default(DateTime) ? "\n(표시값: " + lastOk.ToString("HH:mm") + " 기준)" : ""));
+        SetNormalTip(msg + (lastOk != default(DateTime) ? "\n(표시값: " + lastOk.ToString("HH:mm") + " 기준)" : ""));
         Invalidate();
     }
 
@@ -638,9 +638,23 @@ class UsageForm : Form
         bool showVer = Height >= Px(44);
         int vh = Px(10);
         int ly = showVer ? (Height - lp - vh) / 2 : (Height - lp) / 2;
-        if (logo != null) g.DrawImage(logo, Px(PadX - 1), ly);
+        bool dimIcon = updateVer != null && !blinkOn;   // 업데이트 필요 시 점멸(꺼진 단계)
+        if (logo != null)
+        {
+            if (dimIcon)
+            {
+                using (var ia = new System.Drawing.Imaging.ImageAttributes())
+                {
+                    var cm = new System.Drawing.Imaging.ColorMatrix(); cm.Matrix33 = 0.18f;
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(logo, new Rectangle(Px(PadX - 1), ly, lp, lp), 0, 0, lp, lp, GraphicsUnit.Pixel, ia);
+                }
+            }
+            else g.DrawImage(logo, Px(PadX - 1), ly);
+        }
+        Color verColor = updateVer == null ? Dim : (blinkOn ? Orange : Color.FromArgb(60, 60, 60));
         if (showVer)
-            TextRenderer.DrawText(g, Updater.CurVer, fVer, new Rectangle(0, ly + lp + Px(1), Px(IconW + 2), vh), Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Updater.CurVer, fVer, new Rectangle(0, ly + lp + Px(1), Px(IconW + 2), vh), verColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.NoPadding);
         using (var sep = new Pen(Color.FromArgb(50, 50, 50))) g.DrawLine(sep, Px(IconW + 2), Px(PadY + 2), Px(IconW + 2), Height - Px(PadY + 2));
 
         int y = PadY;
@@ -738,7 +752,58 @@ class UsageForm : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (dragging) Location = new Point(Left + e.X - dragStart.X, Top + e.Y - dragStart.Y);
+        if (dragging)
+        {
+            if (Math.Abs(e.X - dragStart.X) + Math.Abs(e.Y - dragStart.Y) > 2) moved = true;
+            Location = new Point(Left + e.X - dragStart.X, Top + e.Y - dragStart.Y);
+        }
+        bool inIcon = e.X < Px(IconW + 2);
+        if (inIcon != tipInIcon) { tipInIcon = inIcon; ApplyTip(); }
+    }
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (tipInIcon) { tipInIcon = false; ApplyTip(); }
+    }
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        // 점멸 중인 로고를 클릭하면 바로 업데이트 확인
+        if (e.Button == MouseButtons.Left && !moved && updateVer != null && e.X < Px(IconW + 2)) Updater.CheckAsync(this, true);
+        moved = false;
+    }
+
+    // ── 업데이트 알림 표시(로고·버전 점멸 + 툴팁) ──
+    string updateVer; bool blinkOn = true, tipInIcon, moved;
+    string normalTip = "";
+    System.Windows.Forms.Timer blinkTimer;
+
+    void SetNormalTip(string t) { normalTip = t; ApplyTip(); }
+    void ApplyTip()
+    {
+        string t = tipInIcon && updateVer != null
+            ? "업데이트 필요\n새 버전 v" + updateVer + " 사용 가능 (현재 v" + Updater.CurVer + ")\n로고를 클릭하면 업데이트합니다."
+            : tipInIcon ? "Claude 사용량 미니 v" + Updater.CurVer + " (최신 버전)" : normalTip;
+        tip.SetToolTip(this, t);
+    }
+    Rectangle IconRect() { return new Rectangle(0, 0, Px(IconW + 3), Height); }
+
+    public void SetUpdateAvailable(string ver)
+    {
+        if (ver == updateVer) return;
+        updateVer = ver;
+        if (ver != null)
+        {
+            if (blinkTimer == null)
+            {
+                blinkTimer = new System.Windows.Forms.Timer { Interval = 600 };
+                blinkTimer.Tick += (s, e) => { blinkOn = !blinkOn; Invalidate(IconRect()); };
+            }
+            blinkTimer.Start();
+        }
+        else if (blinkTimer != null) { blinkTimer.Stop(); blinkOn = true; }
+        ApplyTip();
+        Invalidate(IconRect());
     }
     protected override void OnMouseUp(MouseEventArgs e)
     {
@@ -808,6 +873,8 @@ static class Updater
                 if (err != null) { if (manual) MessageBox.Show(owner, "업데이트 확인 실패: " + err, "Claude 사용량 미니"); return; }
                 Version nv, cv;
                 if (!Version.TryParse(ver, out nv) || !Version.TryParse(CurVer, out cv)) return;
+                var uf = owner as UsageForm;
+                if (uf != null) uf.SetUpdateAvailable(nv > cv ? ver : null);
                 if (nv <= cv) { if (manual) MessageBox.Show(owner, "최신 버전입니다. (v" + CurVer + ")", "Claude 사용량 미니"); return; }
                 if (!manual && notified == ver) return;   // 같은 버전은 자동 알림 1회만
                 notified = ver;
